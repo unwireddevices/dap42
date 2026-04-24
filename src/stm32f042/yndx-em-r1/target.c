@@ -1,7 +1,19 @@
 /*
  * Copyright (c) 2016, Devan Lai
  * Copyright (c) 2019, Unwired Devices LLC <info@unwds.com>
- * Copyright (c) 2026, Yandex LLC <olartam@yandex-team.ru>
+ * Copyright (c) 2026, Oleg Artamonov <oleg@olegart.ru>
+ * 
+ * Copyright (c) 2026, Egor Mikerin <egor4kus@yandex.ru>
+ * Copyright (c) 2026, Arkady Pavlov <bylotonix@gmail.com>
+ * Copyright (c) 2026, Raul Alimbekov <raulalimbekov@gmail.com>
+ * Copyright (c) 2026, Victoria Patokova <vpatokova@gmail.com>
+ * Copyright (c) 2026, Iaroslav Muravev <yaroslav.muravev.work@yandex.ru>
+ * Copyright (c) 2026, Igor Kim <kimigor157@gmail.com>
+ * Copyright (c) 2026, Naum Novikov <naumnovikov.it@gmail.com>
+ * Copyright (c) 2026, Ilya Simonov <simalin2020@gmail.com>
+ * Copyright (c) 2026, Dmitry Malinitskiy <malinitckiydimitry@gmail.com>
+ * Copyright (c) 2026, Ivan Vetlugin <ivanvet31@ivanvet31.ru>
+ * Copyright (c) 2026, Igor Dobritsa <igordobrica60@gmail.com>
  *
  * Permission to use, copy, modify, and/or distribute this software
  * for any purpose with or without fee is hereby granted, provided
@@ -35,6 +47,7 @@
 #include "target.h"
 #include "config.h"
 #include "console.h"
+#include "battery_model.h"
 #include "DAP/CMSIS_DAP_config.h"
 #include "DAP/CMSIS_DAP.h"
 #include "DFU/DFU.h"
@@ -53,6 +66,16 @@
 #define TIM2_PRESCALER_50US     1250
 
 #define TIM2_PRESCALER          TIM2_PRESCALER_3US
+
+#if TIM2_PRESCALER == TIM2_PRESCALER_3US
+#define ADC_SAMPLE_PERIOD_US    3
+#elif TIM2_PRESCALER == TIM2_PRESCALER_10US
+#define ADC_SAMPLE_PERIOD_US    10
+#elif TIM2_PRESCALER == TIM2_PRESCALER_50US
+#define ADC_SAMPLE_PERIOD_US    50
+#else
+#error "Unsupported TIM2 prescaler"
+#endif
 
 #define ADC_SAMPLE_TIME         ADC_SMPTIME_007DOT5
 
@@ -128,8 +151,11 @@ static volatile uint8_t cmd_int = 0;
 static volatile bool dap_connected = false;
 
 static volatile bool board_v2 = false;
+static bool battery_auto_enabled = false;
 
-#define USB_COMMAND_SIZE    20
+#define USB_COMMAND_SIZE    96
+static volatile bool usb_command_pending = false;
+static uint8_t usb_command[USB_COMMAND_SIZE + 1];
 
 static volatile struct {
     uint32_t current[3];
@@ -138,6 +164,13 @@ static volatile struct {
     uint32_t voltage;
     uint32_t vcount;
 } adc_data;
+
+static volatile struct {
+    uint64_t c_acc_01ua_us;    /* charge accumulator in 0.1uA*us */
+    fixed_t current_c;         /* current used capacity, Ah */
+    fixed_t voltage_slow_part; /* voltage term that depends on C */
+    fixed_t voltage_fast_part; /* voltage term that depends on I */
+} battery_state;
 
 typedef enum {
     SHOW_SECONDS        = 1 << 0,
@@ -151,6 +184,7 @@ typedef enum {
     CMD_INT_CALIBRATE   = 1 << 0,
     CMD_INT_CONSOLEOUT  = 1 << 1,
     CMD_INT_LCDOUT      = 1 << 2,
+    CMD_INT_BATTERY_SLOW = 1 << 3,
 } internal_commands_t;
 
 /* emb_settings size must be multiple of 4 */
@@ -161,6 +195,22 @@ static volatile struct {
     uint32_t show;
     uint32_t baudrate;
     uint32_t dap_active;
+
+    /* Battery parameters */
+    fixed_t start_c;   /* initial used capacity, Ah */
+    fixed_t q;         /* nominal full capacity, Ah */
+    fixed_t r;         /* internal resistance, Ohm */
+
+    /* Empirical coefficients */
+    fixed_t e0;        /* base voltage, V */
+    fixed_t k1;        /* coefficient for ln(1 - C/Q), V */
+    fixed_t k2;        /* coefficient for ln(C/Q), V */
+    fixed_t a;         /* exponential term amplitude, V */
+    fixed_t b;         /* exponential term coefficient, 1/Ah */
+
+    /* Output-voltage calibration */
+    uint32_t vout_min_mv; /* duty=VOUT_PWM_PERIOD */
+    uint32_t vout_max_mv; /* duty=0 */
 } emb_settings;
 
 /* last flash page (1KB on STM32F042) is for settings */
@@ -196,7 +246,131 @@ void DAP_On_Disconnect(void) {
     }
 }
 
+static void set_real_voltage(void);
+static void set_vout_duty(uint32_t duty);
+static void set_battery_auto(bool enabled);
+
+static void battery_update_fast(uint32_t range, uint32_t raw_sum, uint32_t samples) {
+    if (samples == 0) {
+        return;
+    }
+
+    /*
+     * Keep the same conversion path as the existing firmware:
+     * raw ADC average -> shunt voltage in 0.1 mV -> current in 0.1 uA.
+     */
+    uint32_t raw_avg = DIV_ROUND_CLOSEST(raw_sum, samples);
+    uint32_t sense_01mv = (vdda * (10 * raw_avg)) / 4095;
+    uint32_t current_01ua = 0;
+
+    switch (range) {
+        case 0:
+            current_01ua = DIV_ROUND_CLOSEST(10 * sense_01mv, 102);
+            break;
+        case 1:
+            current_01ua = 100 * DIV_ROUND_CLOSEST(10 * sense_01mv, 102);
+            break;
+        case 2:
+            current_01ua = 100 * 100 * DIV_ROUND_CLOSEST(10 * sense_01mv, 102);
+            break;
+        default:
+            return;
+    }
+
+    /* Charge accumulator in 0.1 uA * us. */
+    battery_state.c_acc_01ua_us +=
+        (uint64_t)current_01ua * samples * ADC_SAMPLE_PERIOD_US;
+
+    /* Fast voltage part: -R * I, where I is converted to A in Q16.16. */
+    fixed_t current_a = (fixed_t)DIV_ROUND_CLOSEST(
+        (uint64_t)current_01ua * FIXED_ONE,
+        10000000ULL
+    );
+    battery_state.voltage_fast_part = -fixed_mul(emb_settings.r, current_a);
+    if (battery_auto_enabled) {
+        set_real_voltage();
+    }
+}
+
+static void battery_update_slow(void) {
+    fixed_t c_delta = (fixed_t)DIV_ROUND_CLOSEST(
+        battery_state.c_acc_01ua_us,
+        549316406250ULL
+    );
+
+    battery_state.current_c = fixed_add(battery_state.current_c, c_delta);
+    battery_state.c_acc_01ua_us = 0;
+
+    if (emb_settings.q <= 0) {
+        return;
+    }
+
+    fixed_t ratio1 = fixed_div(battery_state.current_c, emb_settings.q);
+    fixed_t arg1 = fixed_sub(FIXED_ONE, ratio1);
+    fixed_t ln1 = fixed_ln(arg1);
+
+    fixed_t ln2 = fixed_ln(ratio1);
+
+    fixed_t BC = fixed_mul(emb_settings.b, battery_state.current_c);
+    fixed_t negBC = -BC;
+    fixed_t exp_term = fixed_mul(emb_settings.a, fixed_exp(negBC));
+
+    fixed_t term1 = fixed_mul(emb_settings.k1, ln1);
+    fixed_t term2 = fixed_mul(emb_settings.k2, ln2);
+    fixed_t sum = fixed_add(emb_settings.e0, term1);
+    sum = fixed_add(sum, term2);
+    sum = fixed_add(sum, exp_term);
+
+    battery_state.voltage_slow_part = sum;
+    if (battery_auto_enabled) {
+        set_real_voltage();
+    }
+}
+
+static fixed_t fixed_from_x1000(long value) {
+    return (fixed_t)DIV_ROUND_CLOSEST((int64_t)value * FIXED_ONE, 1000);
+}
+
+static long fixed_to_x1000(fixed_t value) {
+    return (long)DIV_ROUND_CLOSEST((int64_t)value * 1000, FIXED_ONE);
+}
+
+static void print_vout_range(void) {
+    char str[48];
+    snprintf(str, sizeof(str), "[VRG] vrange %lu %lu",
+             emb_settings.vout_min_mv,
+             emb_settings.vout_max_mv);
+    vcdc_println(str);
+}
+
+static void print_battery_params(void) {
+    char str[96];
+    snprintf(str, sizeof(str),
+             "[PAR] params %ld %ld %ld %ld %ld %ld %ld %ld",
+             fixed_to_x1000(emb_settings.start_c),
+             fixed_to_x1000(emb_settings.q),
+             fixed_to_x1000(emb_settings.r),
+             fixed_to_x1000(emb_settings.e0),
+             fixed_to_x1000(emb_settings.k1),
+             fixed_to_x1000(emb_settings.k2),
+             fixed_to_x1000(emb_settings.a),
+             fixed_to_x1000(emb_settings.b));
+    vcdc_println(str);
+}
+
+static void set_battery_auto(bool enabled)
+{
+    battery_auto_enabled = enabled;
+}
+
 static void disable_power(void) {
+    if (!gpio_get(PWR_EXTX1_EN_PORT, PWR_EXTX1_EN_PIN) &&
+        !gpio_get(PWR_DCDC_EN_PORT, PWR_DCDC_EN_PIN) &&
+        !gpio_get(PWR_USBC_EN_PORT, PWR_USBC_EN_PIN)) {
+        vcdc_println("[INF] already off");
+        return;
+    }
+
     /* Stop TIM2 */
     timer_disable_counter(TIM2);
     
@@ -448,6 +622,7 @@ void dma1_channel1_isr(void) {
         for (int i = 0; i < DMA_DATA_SIZE/2; i++) {
             data += dma_data[i];
         }
+        battery_update_fast(range, data, DMA_DATA_SIZE/2);
         data = DIV_ROUND_CLOSEST(data, DMA_DATA_SIZE/2);
         adc_data.raw_current[range] += data;
         adc_data.count[range] += 1;
@@ -458,6 +633,7 @@ void dma1_channel1_isr(void) {
         for (int i = DMA_DATA_SIZE/2; i < DMA_DATA_SIZE; i++) {
             data += dma_data[i];
         }
+        battery_update_fast(range, data, DMA_DATA_SIZE/2);
         data = DIV_ROUND_CLOSEST(data, DMA_DATA_SIZE/2);
         adc_data.raw_current[range] += data;
         adc_data.count[range] += 1;
@@ -592,6 +768,7 @@ void adc_comp_isr(void)
             data += data_ptr[i];
         }
 
+        battery_update_fast(range, data, size);
         data = DIV_ROUND_CLOSEST(data, size);
         adc_data.raw_current[range] += data;
         adc_data.count[range] += 1;
@@ -600,37 +777,156 @@ void adc_comp_isr(void)
 
 static void console_command_parser(uint8_t *usb_command) {
     const char *help_period = "period <ms> - set period in milliseconds, 10 to 1000";
-    const char *help_iface = "iface <on|off> - enable/disable UART and SWD interfaces";
+    // const char *help_iface = "iface <on|off> - enable/disable UART and SWD interfaces";
     const char *help_power = "power <on|off> - enable/disable onboard DC/DC";
     const char *help_maxreset = "maxreset - reset maximum current";
     const char *help_display = "display <N> - set display mode by number";
     const char *help_calibrate = "calibrate <mV> - calibrate voltage divider";
+    const char *help_vout = "vout <duty> - set DC/DC PWM duty value";
+    const char *help_vrange = "vrange [<min> <max>] - get/set output voltage range in mV";
+    const char *help_auto = "auto <on|off> - enable/disable autonomous firmware mode";
     const char *help_show = "show <SEC|VOL|CUR|AHR|WHR|all> - report values";
     const char *help_hide = "hide <SEC|VOL|CUR|AHR|WHR|all> - don't report values";
-    const char *help_baudrate = "baudrate <bps> - set target UART baudrate";
-    const char *help_reset = "reset - reset target";
-    const char *help_boot = "boot - switch target to bootloader mode";
-    const char *help_dap = "dap <on|off> - stop current measurements when DAP is active";
+    // const char *help_baudrate = "baudrate <bps> - set target UART baudrate";
+    // const char *help_reset = "reset - reset target";
+    // const char *help_boot = "boot - switch target to bootloader mode";
+    // const char *help_dap = "dap <on|off> - stop current measurements when DAP is active";
+    const char *help_params = "params [<C> <Q> <R> <E0> <k1> <k2> <a> <b>] - get/set battery model parameters, x1000";
+    const char *help_savec = "savec - save current C as start_c";
 
     int cmdlen;
 
     if (memcmp((char *)usb_command, "help", strlen("help")) == 0) {
         vcdc_println(help_period);
-        vcdc_println(help_reset);
-        vcdc_println(help_boot);
-        vcdc_println(help_iface);
+        // vcdc_println(help_reset);
+        // vcdc_println(help_boot);
+        // vcdc_println(help_iface);
         vcdc_println(help_power);
         vcdc_println(help_display);
         vcdc_println(help_maxreset);
         vcdc_println(help_calibrate);
+        vcdc_println(help_vout);
+        vcdc_println(help_vrange);
+        vcdc_println(help_auto);
         vcdc_println(help_show);
         vcdc_println(help_hide);
-        vcdc_println(help_baudrate);
-        vcdc_println(help_dap);
+        // vcdc_println(help_baudrate);
+        // vcdc_println(help_dap);
+        vcdc_println(help_params);
+        vcdc_println(help_savec);
     }
     else
     if (memcmp((char *)usb_command, "maxreset", strlen("maxreset")) == 0) {
         current_max_ua = 0;
+    }
+    else
+    if (memcmp((char *)usb_command, "savec", strlen("savec")) == 0) {
+        emb_settings.start_c = battery_state.current_c;
+        save_settings();
+        vcdc_println("[INF] Current C saved as start_c");
+        print_battery_params();
+    }
+    else
+    if (memcmp((char *)usb_command, "params", cmdlen = strlen("params")) == 0) {
+        if (((char *)usb_command)[cmdlen] == 0) {
+            print_battery_params();
+            return;
+        }
+
+        if (((char *)usb_command)[cmdlen] != ' ') {
+            vcdc_println(help_params);
+            return;
+        }
+
+        char *ptr = (char *)&usb_command[cmdlen + 1];
+        char *endptr;
+        long start_c;
+        long q;
+        long r;
+        long e0;
+        long k1;
+        long k2;
+        long a;
+        long b;
+
+        start_c = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        q = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        r = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        e0 = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        k1 = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        k2 = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        a = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+        ptr = endptr;
+
+        b = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_params);
+            return;
+        }
+
+        if ((start_c < 0) || (q <= 0) || (r < 0) || (start_c > q)) {
+            vcdc_println(help_params);
+            return;
+        }
+
+        emb_settings.start_c = fixed_from_x1000(start_c);
+        emb_settings.q = fixed_from_x1000(q);
+        emb_settings.r = fixed_from_x1000(r);
+        emb_settings.e0 = fixed_from_x1000(e0);
+        emb_settings.k1 = fixed_from_x1000(k1);
+        emb_settings.k2 = fixed_from_x1000(k2);
+        emb_settings.a = fixed_from_x1000(a);
+        emb_settings.b = fixed_from_x1000(b);
+
+        battery_state.c_acc_01ua_us = 0;
+        battery_state.current_c = emb_settings.start_c;
+        battery_state.voltage_fast_part = 0;
+        battery_state.voltage_slow_part = 0;
+        battery_update_slow();
+
+        save_settings();
+        vcdc_println("[INF] Battery parameters saved");
+        print_battery_params();
     }
     else
     if (memcmp((char *)usb_command, "period ", cmdlen = strlen("period ")) == 0) {
@@ -652,58 +948,59 @@ static void console_command_parser(uint8_t *usb_command) {
         }
     }
     else
-    if (memcmp((char *)usb_command, "baudrate ", cmdlen = strlen("baudrate ")) == 0) {
-        int baudrate = strtol((char *)&usb_command[cmdlen], NULL, 10);
+    // if (memcmp((char *)usb_command, "baudrate ", cmdlen = strlen("baudrate ")) == 0) {
+    //     int baudrate = strtol((char *)&usb_command[cmdlen], NULL, 10);
 
-        if (baudrate != 0) {
-            vcdc_print("[INF] Baudrate is ");
-            char str[10];
-            snprintf(str, 10, "%d", baudrate);
-            vcdc_print(str);
-            vcdc_println(" bps");
+    //     if (baudrate != 0) {
+    //         vcdc_print("[INF] Baudrate is ");
+    //         char str[10];
+    //         snprintf(str, 10, "%d", baudrate);
+    //         vcdc_print(str);
+    //         vcdc_println(" bps");
             
-            console_reconfigure(baudrate, 8, USART_STOPBITS_1, USART_PARITY_NONE);
+    //         console_reconfigure(baudrate, 8, USART_STOPBITS_1, USART_PARITY_NONE);
             
-            emb_settings.baudrate = baudrate;
-            save_settings();
-        }
-        else {
-            vcdc_println(help_baudrate);
-            vcdc_send_buffer_space();
-        }
-    }
-    else
-    if (memcmp((char *)usb_command, "iface ", cmdlen = strlen("iface ")) == 0) {
-        if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
-            is_interface_connected = false;
-            button2_counter = 100;
-        }
-        else
-        if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
-            is_interface_connected = true;
-            button2_counter = 100;
-        }
-        else {
-            vcdc_println(help_iface);
-            vcdc_send_buffer_space();
-        }
-    }
-    if (memcmp((char *)usb_command, "dap ", cmdlen = strlen("dap ")) == 0) {
-        if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
-            emb_settings.dap_active = 1;
-            save_settings();
-        }
-        else
-        if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
-            emb_settings.dap_active = 0;
-            save_settings();
-        }
-        else {
-            vcdc_println(help_iface);
-            vcdc_send_buffer_space();
-        }
-    }
-    else
+    //         emb_settings.baudrate = baudrate;
+    //         save_settings();
+    //     }
+    //     else {
+    //         vcdc_println(help_baudrate);
+    //         vcdc_send_buffer_space();
+    //     }
+    // }
+    // else
+    // if (memcmp((char *)usb_command, "iface ", cmdlen = strlen("iface ")) == 0) {
+    //     if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
+    //         is_interface_connected = false;
+    //         button2_counter = 100;
+    //     }
+    //     else
+    //     if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
+    //         is_interface_connected = true;
+    //         button2_counter = 100;
+    //     }
+    //     else {
+    //         vcdc_println(help_iface);
+    //         vcdc_send_buffer_space();
+    //     }
+    // }
+    // else
+    // if (memcmp((char *)usb_command, "dap ", cmdlen = strlen("dap ")) == 0) {
+    //     if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
+    //         emb_settings.dap_active = 1;
+    //         save_settings();
+    //     }
+    //     else
+    //     if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
+    //         emb_settings.dap_active = 0;
+    //         save_settings();
+    //     }
+    //     else {
+    //         vcdc_println(help_iface);
+    //         vcdc_send_buffer_space();
+    //     }
+    // }
+    // else
     if (memcmp((char *)usb_command, "power ", cmdlen = strlen("power ")) == 0) {
         if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
             target_power_state = false;
@@ -711,6 +1008,10 @@ static void console_command_parser(uint8_t *usb_command) {
         }
         else
         if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
+            if (!target_power_state) {
+                vcdc_println("[INF] already off");
+                return;
+            }
             target_power_state = true;
             button1_counter = 100;
         }
@@ -725,29 +1026,29 @@ static void console_command_parser(uint8_t *usb_command) {
         display_mode = strtol((char *)&usb_command[cmdlen], NULL, 10);
     }
     else
-    if (memcmp((char *)usb_command, "reset ", cmdlen = strlen("reset ")) == 0) {
-        #if nRESET_GPIO_INVERT
-            gpio_set(TARGET_RESET_PORT, TARGET_RESET_PIN);
-        #else
-            gpio_clear(TARGET_RESET_PORT, TARGET_RESET_PIN);
-        #endif
+    // if (memcmp((char *)usb_command, "reset", cmdlen = strlen("reset")) == 0) {
+    //     #if nRESET_GPIO_INVERT
+    //         gpio_set(TARGET_RESET_PORT, TARGET_RESET_PIN);
+    //     #else
+    //         gpio_clear(TARGET_RESET_PORT, TARGET_RESET_PIN);
+    //     #endif
         
-        target_release_reset = 100; /* 100 ms */
-    }
-    else
-    if (memcmp((char *)usb_command, "boot ", cmdlen = strlen("boot ")) == 0) {
-        #if nRESET_GPIO_INVERT
-            gpio_set(TARGET_RESET_PORT, TARGET_RESET_PIN);
-        #else
-            gpio_clear(TARGET_RESET_PORT, TARGET_RESET_PIN);
-        #endif
+    //     target_release_reset = 100; /* 100 ms */
+    // }
+    // else
+    // if (memcmp((char *)usb_command, "boot", cmdlen = strlen("boot")) == 0) {
+    //     #if nRESET_GPIO_INVERT
+    //         gpio_set(TARGET_RESET_PORT, TARGET_RESET_PIN);
+    //     #else
+    //         gpio_clear(TARGET_RESET_PORT, TARGET_RESET_PIN);
+    //     #endif
         
-        gpio_clear(TARGET_BOOT_PORT, TARGET_BOOT_PIN); /* inverted */
+    //     gpio_clear(TARGET_BOOT_PORT, TARGET_BOOT_PIN); /* inverted */
         
-        target_release_boot = 750; /* 750 ms */
-        target_release_reset = 100; /* 100 ms */
-    }
-    else
+    //     target_release_boot = 750; /* 750 ms */
+    //     target_release_reset = 100; /* 100 ms */
+    // }
+    // else
     if (memcmp((char *)usb_command, "calibrate ", cmdlen = strlen("calibrate ")) == 0) {
         cal_voltage = strtol((char *)&usb_command[cmdlen], NULL, 10);
         if ((cal_voltage > 0) && (cal_voltage < 20000)) {
@@ -761,6 +1062,80 @@ static void console_command_parser(uint8_t *usb_command) {
             current_report_counter = 1;
         } else {
             vcdc_println(help_calibrate);
+        }
+    }
+    else
+    if (memcmp((char *)usb_command, "vout ", cmdlen = strlen("vout ")) == 0) {
+        int duty = strtol((char *)&usb_command[cmdlen], NULL, 10);
+
+        if ((duty >= 0) && (duty <= (int)VOUT_PWM_PERIOD)) {
+            set_vout_duty((uint32_t)duty);
+            char str[40];
+            snprintf(str, 40, "[INF] Vout duty set to %d", duty);
+            vcdc_println(str);
+        } else {
+            vcdc_println(help_vout);
+        }
+    }
+    else
+    if (memcmp((char *)usb_command, "vrange", cmdlen = strlen("vrange")) == 0) {
+        if (((char *)usb_command)[cmdlen] == 0) {
+            print_vout_range();
+            return;
+        }
+
+        if (((char *)usb_command)[cmdlen] != ' ') {
+            vcdc_println(help_vrange);
+            return;
+        }
+
+        char *ptr = (char *)&usb_command[cmdlen + 1];
+        char *endptr;
+        long min_mv;
+        long max_mv;
+
+        min_mv = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_vrange);
+            return;
+        }
+        ptr = endptr;
+
+        max_mv = strtol(ptr, &endptr, 10);
+        if (endptr == ptr) {
+            vcdc_println(help_vrange);
+            return;
+        }
+
+        if ((min_mv <= 0) || (max_mv <= min_mv) || (max_mv > 20000)) {
+            vcdc_println(help_vrange);
+            return;
+        }
+
+        emb_settings.vout_min_mv = (uint32_t)min_mv;
+        emb_settings.vout_max_mv = (uint32_t)max_mv;
+        save_settings();
+        vcdc_println("[INF] Vout range saved");
+
+        if (battery_auto_enabled) {
+            set_real_voltage();
+        }
+
+        print_vout_range();
+    }
+    else
+    if (memcmp((char *)usb_command, "auto ", cmdlen = strlen("auto ")) == 0) {
+        if (memcmp((char *)&usb_command[cmdlen], "on", 2) == 0) {
+            set_battery_auto(true);
+            vcdc_println("[INF] Autonomous mode enabled");
+        }
+        else
+        if (memcmp((char *)&usb_command[cmdlen], "off", 3) == 0) {
+            set_battery_auto(false);
+            vcdc_println("[INF] Autonomous mode disabled");
+        }
+        else {
+            vcdc_println(help_auto);
         }
     }
     else
@@ -872,11 +1247,25 @@ void systick_activity(void)
     /* every 100 ms */
     if (current_report_counter && (current_report_counter % 100 == 0)) {
         /* console command parser */
-        static uint8_t usb_command[USB_COMMAND_SIZE];
-        if (vcdc_recv_buffered(usb_command, USB_COMMAND_SIZE) != 0) {
-            console_command_parser(usb_command);
+        size_t cmd_size;
+
+        if (usb_command_pending) {
+            goto skip_usb_command;
+        }
+
+        cmd_size = vcdc_recv_buffered(usb_command, USB_COMMAND_SIZE);
+        while (cmd_size &&
+               ((usb_command[cmd_size - 1] == '\r') ||
+                (usb_command[cmd_size - 1] == '\n'))) {
+            cmd_size--;
+        }
+
+        if (cmd_size != 0) {
+            usb_command[cmd_size] = 0;
+            usb_command_pending = true;
         }
     }
+skip_usb_command:
     
     if (do_calibrate) {
         do_calibrate--;
@@ -1081,6 +1470,9 @@ void systick_activity(void)
                 energy_accumultated_uah = 0;
                 energy_accumultated_uwh = 0;
                 seconds_passed = 0;
+                /* Enable DC/DC and output switch */
+                gpio_set(PWR_DCDC_EN_PORT, PWR_DCDC_EN_PIN);
+                gpio_set(PWR_EXTX1_EN_PORT, PWR_EXTX1_EN_PIN);
                 /* Enable current shunt (range 2 by default) */
                 gpio_clear(CURRENT_RANGE0_PORT, CURRENT_RANGE0_PIN);
                 gpio_set(CURRENT_RANGE1_PORT, CURRENT_RANGE1_PIN);
@@ -1109,6 +1501,7 @@ void systick_activity(void)
     if (current_report_counter && (current_report_counter % 1000 == 0)) {
         if (target_power_state) {
             seconds_passed += 1;
+            cmd_int |= CMD_INT_BATTERY_SLOW;
         }
     }
     
@@ -1141,10 +1534,20 @@ void systick_activity(void)
 }
 
 void user_activity(void) {
+    if (usb_command_pending) {
+        console_command_parser(usb_command);
+        usb_command_pending = false;
+    }
+
     if (cmd_int & CMD_INT_CALIBRATE) {
         cmd_int &= ~CMD_INT_CALIBRATE;
         calibrate_voltage(cal_voltage);
         disable_power();
+    }
+
+    if (cmd_int & CMD_INT_BATTERY_SLOW) {
+        cmd_int &= ~CMD_INT_BATTERY_SLOW;
+        battery_update_slow();
     }
     
     char cur_str[30] = { 0 };
@@ -1288,6 +1691,76 @@ void user_activity(void) {
     }
 }
 
+/* Setup PWM on PA7 for DC/DC output voltage control.
+ * RC-filtered PWM is injected into DA3 feedback loop (inverted logic:
+ * higher duty -> lower output voltage). */
+static void vout_pwm_setup(void)
+{
+    rcc_periph_clock_enable(VOUT_PWM_RCC);
+
+    /* PA7 as alternate function */
+    gpio_mode_setup(VOUT_PWM_PORT, GPIO_MODE_AF, GPIO_PUPD_NONE, VOUT_PWM_PIN);
+    gpio_set_output_options(VOUT_PWM_PORT, GPIO_OTYPE_PP, GPIO_OSPEED_HIGH, VOUT_PWM_PIN);
+    gpio_set_af(VOUT_PWM_PORT, VOUT_PWM_AF, VOUT_PWM_PIN);
+
+    rcc_periph_reset_pulse(VOUT_PWM_RST);
+    timer_set_mode(VOUT_PWM_TIMER, TIM_CR1_CKD_CK_INT, TIM_CR1_CMS_EDGE, TIM_CR1_DIR_UP);
+    timer_set_prescaler(VOUT_PWM_TIMER, 0);
+    timer_set_period(VOUT_PWM_TIMER, VOUT_PWM_PERIOD - 1);
+
+    timer_set_oc_mode(VOUT_PWM_TIMER, TIM_OC1, TIM_OCM_PWM1);
+    timer_set_oc_polarity_high(VOUT_PWM_TIMER, TIM_OC1);
+    timer_set_oc_value(VOUT_PWM_TIMER, TIM_OC1, VOUT_PWM_PERIOD);
+    timer_enable_oc_output(VOUT_PWM_TIMER, TIM_OC1);
+
+    timer_enable_counter(VOUT_PWM_TIMER);
+}
+
+/* Convert model voltage (Q16.16 volts) to PWM duty using calibrated
+ * real-voltage endpoints from settings:
+ *   duty = VOUT_PWM_PERIOD -> vout_min_mv
+ *   duty = 0               -> vout_max_mv
+ */
+static void set_real_voltage(void)
+{
+    fixed_t voltage = fixed_add(battery_state.voltage_slow_part,
+                                battery_state.voltage_fast_part);
+    int32_t voltage_mv = (int32_t)DIV_ROUND_CLOSEST((int64_t)voltage * 1000, FIXED_ONE);
+    uint32_t min_mv = emb_settings.vout_min_mv;
+    uint32_t max_mv = emb_settings.vout_max_mv;
+    uint32_t clamped_mv;
+    uint32_t duty;
+
+    if (min_mv >= max_mv) {
+        set_vout_duty(VOUT_PWM_PERIOD);
+        return;
+    }
+
+    if (voltage_mv <= (int32_t)min_mv) {
+        clamped_mv = min_mv;
+    }
+    else if (voltage_mv >= (int32_t)max_mv) {
+        clamped_mv = max_mv;
+    }
+    else {
+        clamped_mv = (uint32_t)voltage_mv;
+    }
+
+    duty = (uint32_t)(((uint64_t)VOUT_PWM_PERIOD * (max_mv - clamped_mv)) /
+                      (max_mv - min_mv));
+    set_vout_duty(duty);
+}
+
+/* Set DC/DC output PWM duty value directly as TIM14 CCR1 code.
+ * Valid range: 0..VOUT_PWM_PERIOD (ARR is VOUT_PWM_PERIOD - 1). */
+static void set_vout_duty(uint32_t duty)
+{
+    if (duty > VOUT_PWM_PERIOD) {
+        duty = VOUT_PWM_PERIOD;
+    }
+    timer_set_oc_value(VOUT_PWM_TIMER, TIM_OC1, duty);
+}
+
 /* starts ADC conversion every ~3 us */
 static void tim2_setup(void)
 {
@@ -1369,6 +1842,7 @@ void gpio_setup(void) {
 
     /* Setup timers */
     tim2_setup();
+    vout_pwm_setup();
     
     memcpy((void *)&emb_settings, (void *)FLASH_CONFIG_ADDR, sizeof(emb_settings));
     if (emb_settings.magic != FLASH_CONFIG_MAGIC) {
@@ -1376,6 +1850,16 @@ void gpio_setup(void) {
         emb_settings.period = 100;
         emb_settings.baudrate = DEFAULT_BAUDRATE;
         emb_settings.dap_active = 1;
+        emb_settings.start_c = 0;
+        emb_settings.q = 0;
+        emb_settings.r = 0;
+        emb_settings.e0 = 0;
+        emb_settings.k1 = 0;
+        emb_settings.k2 = 0;
+        emb_settings.a = 0;
+        emb_settings.b = 0;
+        emb_settings.vout_min_mv = VOUT_DEFAULT_MIN_MV;
+        emb_settings.vout_max_mv = VOUT_DEFAULT_MAX_MV;
     }
     
     if ((emb_settings.period < 10) || (emb_settings.period >= 1000)) {
@@ -1385,6 +1869,18 @@ void gpio_setup(void) {
     if ((emb_settings.baudrate == 0) || (emb_settings.baudrate > 1000000)) {
         emb_settings.baudrate = DEFAULT_BAUDRATE;
     }
+
+    if ((emb_settings.vout_min_mv <= 0) ||
+        (emb_settings.vout_min_mv >= emb_settings.vout_max_mv) ||
+        (emb_settings.vout_max_mv > 20000)) {
+        emb_settings.vout_min_mv = VOUT_DEFAULT_MIN_MV;
+        emb_settings.vout_max_mv = VOUT_DEFAULT_MAX_MV;
+    }
+
+    battery_state.c_acc_01ua_us = 0;
+    battery_state.current_c = emb_settings.start_c;
+    battery_state.voltage_slow_part = 0;
+    battery_state.voltage_fast_part = 0;
     
     console_reconfigure(emb_settings.baudrate, 8, USART_STOPBITS_1, USART_PARITY_NONE);
     

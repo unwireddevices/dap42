@@ -1,7 +1,19 @@
 /*
  * Copyright (c) 2016, Devan Lai
  * Copyright (c) 2019, Unwired Devices LLC <info@unwds.com>
- * Copyright (c) 2026, Yandex LLC <olartam@yandex-team.ru>
+ * Copyright (c) 2026, Oleg Artamonov <oleg@olegart.ru>
+ * 
+ * Copyright (c) 2026, Egor Mikerin <egor4kus@yandex.ru>
+ * Copyright (c) 2026, Arkady Pavlov <bylotonix@gmail.com>
+ * Copyright (c) 2026, Raul Alimbekov <raulalimbekov@gmail.com>
+ * Copyright (c) 2026, Victoria Patokova <vpatokova@gmail.com>
+ * Copyright (c) 2026, Iaroslav Muravev <yaroslav.muravev.work@yandex.ru>
+ * Copyright (c) 2026, Igor Kim <kimigor157@gmail.com>
+ * Copyright (c) 2026, Naum Novikov <naumnovikov.it@gmail.com>
+ * Copyright (c) 2026, Ilya Simonov <simalin2020@gmail.com>
+ * Copyright (c) 2026, Dmitry Malinitskiy <malinitckiydimitry@gmail.com>
+ * Copyright (c) 2026, Ivan Vetlugin <ivanvet31@ivanvet31.ru>
+ * Copyright (c) 2026, Igor Dobritsa <igordobrica60@gmail.com>
  *
  * Permission to use, copy, modify, and/or distribute this software
  * for any purpose with or without fee is hereby granted, provided
@@ -82,6 +94,21 @@
 #define PWR_DCDC_EN_PIN			GPIO8
 #define PWR_USBC_EN_PORT		GPIOF
 #define PWR_USBC_EN_PIN			GPIO0
+
+/* DC/DC output voltage control via PWM on PA7 (TIM14_CH1, AF4).
+ * PWM is low-pass filtered by R50-C22-R51 and injected into DC/DC DA3 feedback.
+ * Inverted logic: higher PWM duty -> lower output voltage. */
+#define VOUT_PWM_PORT           GPIOA
+#define VOUT_PWM_PIN            GPIO7
+#define VOUT_PWM_AF             GPIO_AF4
+#define VOUT_PWM_TIMER          TIM14
+#define VOUT_PWM_RCC            RCC_TIM14
+#define VOUT_PWM_RST            RST_TIM14
+#define VOUT_PWM_PERIOD         480     /* 48 MHz / 480 = 100 kHz PWM */
+/* Default real-voltage calibration for autonomous mode:
+ * duty 480 -> about 1.34 V, duty 0 -> about 3.27 V. */
+#define VOUT_DEFAULT_MIN_MV     1340
+#define VOUT_DEFAULT_MAX_MV     3270
 
 #define TARGET_BOOT_PORT        GPIOF
 #define TARGET_BOOT_PIN         GPIO1
